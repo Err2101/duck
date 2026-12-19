@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vesktop Ducking
+Comment=Lower other audio while someone talks in Vesktop
+Exec=@BINDIR@/vesktop-duck-tray
+Icon=@ICON@
+Terminal=false
+Categories=AudioVideo;Audio;
+X-KDE-autostart-after=panel

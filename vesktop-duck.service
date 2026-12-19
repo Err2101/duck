@@ -1,0 +1,12 @@
+[Unit]
+Description=Duck other audio while Vesktop voice is active
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/vesktop-duck
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

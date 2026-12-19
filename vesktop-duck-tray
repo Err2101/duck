@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Tray icon for vesktop-duck: toggle, duck level, sensitivity, exclusions.
+
+Writes ~/.config/vesktop-duck/config.json (the vesktop-duck service reloads it
+within ~0.5s) and reads the service's status file for the icon and meter.
+
+Plasma renders tray menus itself (DBusMenu), which can't host sliders, so the
+right-click menu has quick-pick lists and the sliders live in the Settings
+window (left-click the icon, or Settings... in the menu).
+"""
+import json
+import os
+import subprocess
+import sys
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase,
+                           QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFormLayout, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QProgressBar, QPushButton, QSlider, QSystemTrayIcon,
+                               QVBoxLayout, QWidget)
+
+CONFIG = os.path.expanduser("~/.config/vesktop-duck/config.json")
+STATUS = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "vesktop-duck.status")
+DEFAULTS = {"enabled": True, "duck_level": 60, "threshold_db": -30.0, "exclude": [],
+            "voice_apps": ["vesktop"]}
+LEVEL_PICKS = [20, 30, 40, 50, 60, 70, 80, 90]
+THRESH_PICKS = [-20, -25, -30, -35, -40, -45]
+METER_MIN, METER_MAX = -60, 0
+
+DUCK = 0x1F986
+EMOJI_FONTS = ["Noto Color Emoji", "Twemoji", "JoyPixels", "EmojiOne Color",
+               "Apple Color Emoji", "Segoe UI Emoji"]
+# used when no emoji font with a duck is installed
+FALLBACK_ICONS = {"idle": "audio-volume-high", "ducking": "audio-volume-low",
+                  "disabled": "audio-volume-muted", "stopped": "dialog-warning"}
+_icon_cache = {}
+_emoji_font = False
+
+
+def emoji_font():
+    """First installed emoji font that actually has the duck glyph, or None."""
+    global _emoji_font
+    if _emoji_font is False:
+        _emoji_font = None
+        installed = set(QFontDatabase.families())
+        for fam in EMOJI_FONTS:
+            if fam in installed and QFontMetrics(QFont(fam)).inFontUcs4(DUCK):
+                _emoji_font = fam
+                break
+    return _emoji_font
+
+
+def duck_icon(state):
+    """The duck emoji, with a badge for the state:
+    idle = plain, ducking = blue down-arrow, disabled = greyed out,
+    stopped = red '!'. Falls back to theme speaker icons without an emoji font."""
+    if state in _icon_cache:
+        return _icon_cache[state]
+    fam = emoji_font()
+    if fam is None:
+        icon = QIcon.fromTheme(FALLBACK_ICONS.get(state, "audio-volume-high"))
+        if icon.isNull():                    # no icon theme either: plain dot
+            pm = QPixmap(64, 64)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor({"ducking": "#1d99f3", "disabled": "#7f8c8d",
+                               "stopped": "#da4453"}.get(state, "#f4b400")))
+            p.drawEllipse(8, 8, 48, 48)
+            p.end()
+            icon = QIcon(pm)
+        _icon_cache[state] = icon
+        return icon
+    icon = QIcon()
+    for size in (16, 22, 24, 32, 48, 64, 128):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        font = QFont(fam)
+        font.setPixelSize(int(size * 0.84))
+        p.setFont(font)
+        if state == "disabled":
+            p.setOpacity(0.35)
+        p.drawText(pm.rect(), Qt.AlignCenter, "\U0001F986")
+        p.setOpacity(1.0)
+        b = size * 0.46                      # badge diameter, bottom-right
+        x, y = size - b, size - b
+        if state == "ducking":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#1d99f3"))
+            p.drawEllipse(x, y, b, b)
+            arrow = QPainterPath()
+            cx, top, bot, w = x + b / 2, y + b * 0.22, y + b * 0.80, b * 0.30
+            arrow.moveTo(cx - w, top + b * 0.25)
+            arrow.lineTo(cx, bot)
+            arrow.lineTo(cx + w, top + b * 0.25)
+            pen = QPen(Qt.white, max(1.5, b * 0.16), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(arrow)
+            p.drawLine(int(cx), int(top), int(cx), int(bot))
+        elif state == "stopped":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#da4453"))
+            p.drawEllipse(x, y, b, b)
+            f = QFont()
+            f.setBold(True)
+            f.setPixelSize(int(b * 0.8))
+            p.setFont(f)
+            p.setPen(Qt.white)
+            p.drawText(int(x), int(y), int(b), int(b), Qt.AlignCenter, "!")
+        p.end()
+        icon.addPixmap(pm)
+    _icon_cache[state] = icon
+    return icon
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            cfg.update(json.load(f))
+    except (OSError, json.JSONDecodeError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def read_status():
+    try:
+        with open(STATUS) as f:
+            state, level = f.read().split()
+        return state, float(level)
+    except (OSError, ValueError):
+        return "stopped", -100.0
+
+
+def playing_apps():
+    """{application.name: process binary} for every playback stream."""
+    out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
+                         capture_output=True, text=True).stdout
+    try:
+        inputs = json.loads(out)
+    except json.JSONDecodeError:
+        return {}
+    apps = {}
+    for si in inputs:
+        props = si.get("properties", {})
+        name = props.get("application.name")
+        if not name or props.get("media.name") == "duck-monitor":
+            continue
+        apps[name] = props.get("application.process.binary", "")
+    return apps
+
+
+def is_voice(name, binary, cfg):
+    """Same rule as the service: app name or binary, case-insensitive."""
+    voice = {str(v).lower() for v in cfg["voice_apps"]}
+    return name.lower() in voice or (binary or "").lower() in voice
+
+
+def app_lists(cfg):
+    """(voice candidates, duckable apps) for the menus: what's playing now plus
+    anything already in the config, so entries survive the app closing."""
+    playing = playing_apps()
+    voice, other = {}, {}
+    for name, binary in playing.items():
+        (voice if is_voice(name, binary, cfg) else other)[name] = binary
+    for v in cfg["voice_apps"]:
+        if not any(is_voice(n, b, {"voice_apps": [v]}) for n, b in voice.items()):
+            voice[v] = ""
+    for name in cfg["exclude"]:
+        other.setdefault(name, "")
+    names = sorted(set(voice) | set(other), key=str.lower)
+    return names, voice, other
+
+
+def service_running():
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "vesktop-duck"]).returncode == 0
+
+
+class Settings(QWidget):
+    def __init__(self, tray):
+        super().__init__()
+        self.tray = tray
+        self.setWindowTitle("Vesktop Ducking")
+        self.setWindowIcon(duck_icon("idle"))
+        self.setMinimumWidth(380)
+
+        self.enabled = QCheckBox("Duck other audio when someone talks")
+        self.enabled.toggled.connect(lambda v: self.tray.update_config(enabled=v))
+
+        self.level = QSlider(Qt.Horizontal)
+        self.level.setRange(0, 100)
+        self.level.setSingleStep(5)
+        self.level.setPageStep(10)
+        self.level.setTickInterval(10)
+        self.level.setTickPosition(QSlider.TicksBelow)
+        self.level_lbl = QLabel()
+        self.level_lbl.setMinimumWidth(48)
+        self.level.valueChanged.connect(self._level_changed)
+
+        self.thresh = QSlider(Qt.Horizontal)
+        self.thresh.setRange(METER_MIN, -10)
+        self.thresh.setPageStep(5)
+        self.thresh.setTickInterval(5)
+        self.thresh.setTickPosition(QSlider.TicksBelow)
+        self.thresh_lbl = QLabel()
+        self.thresh_lbl.setMinimumWidth(48)
+        self.thresh.valueChanged.connect(self._thresh_changed)
+
+        self.meter = QProgressBar()
+        self.meter.setRange(METER_MIN, METER_MAX)
+        self.meter.setTextVisible(True)
+        self.state_lbl = QLabel()
+
+        self.voice = QListWidget()
+        self.voice.setMaximumHeight(90)
+        self.voice.itemChanged.connect(self._voice_toggled)
+        self.apps = QListWidget()
+        self.apps.itemChanged.connect(self._app_toggled)
+        refresh = QPushButton("Refresh apps")
+        refresh.clicked.connect(self.load)
+
+        # debounce slider writes so dragging doesn't spam the config file
+        self.pending = {}
+        self.debounce = QTimer(self, singleShot=True, interval=250)
+        self.debounce.timeout.connect(self._flush)
+
+        form = QFormLayout()
+        row = QHBoxLayout(); row.addWidget(self.level); row.addWidget(self.level_lbl)
+        form.addRow("Duck others to:", row)
+        row = QHBoxLayout(); row.addWidget(self.thresh); row.addWidget(self.thresh_lbl)
+        form.addRow("Sensitivity:", row)
+        form.addRow("Voice level:", self.meter)
+        form.addRow("", self.state_lbl)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.enabled)
+        lay.addLayout(form)
+        lay.addWidget(QLabel("Listen to (voice app):"))
+        lay.addWidget(self.voice)
+        lay.addWidget(QLabel("Don't duck these apps:"))
+        lay.addWidget(self.apps)
+        lay.addWidget(refresh, alignment=Qt.AlignRight)
+
+        self.timer = QTimer(self, interval=100)
+        self.timer.timeout.connect(self._tick)
+
+    def load(self):
+        cfg = load_config()
+        widgets = (self.enabled, self.level, self.thresh, self.apps, self.voice)
+        for w in widgets:
+            w.blockSignals(True)
+        self.enabled.setChecked(cfg["enabled"])
+        self.level.setValue(int(cfg["duck_level"]))
+        self.thresh.setValue(int(round(cfg["threshold_db"])))
+        names, voice, other = app_lists(cfg)
+        excluded = set(cfg["exclude"])
+        self.voice.clear()
+        self.apps.clear()
+        for name in names:
+            item = QListWidgetItem(name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setData(Qt.UserRole, voice.get(name, other.get(name, "")))
+            item.setCheckState(Qt.Checked if name in voice else Qt.Unchecked)
+            self.voice.addItem(item)
+            if name in other:
+                item = QListWidgetItem(name)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if name in excluded else Qt.Unchecked)
+                self.apps.addItem(item)
+        for w in widgets:
+            w.blockSignals(False)
+        self._labels()
+
+    def _labels(self):
+        self.level_lbl.setText(f"{self.level.value()}%")
+        self.thresh_lbl.setText(f"{self.thresh.value()} dB")
+
+    def _level_changed(self, v):
+        self._labels()
+        self.pending["duck_level"] = v
+        self.debounce.start()
+
+    def _thresh_changed(self, v):
+        self._labels()
+        self.pending["threshold_db"] = float(v)
+        self.debounce.start()
+
+    def _flush(self):
+        if self.pending:
+            self.tray.update_config(**self.pending)
+            self.pending = {}
+
+    def _app_toggled(self, item):
+        self.tray.set_excluded(item.text(), item.checkState() == Qt.Checked)
+
+    def _voice_toggled(self, item):
+        self.tray.set_voice(item.text(), item.data(Qt.UserRole), item.checkState() == Qt.Checked)
+        QTimer.singleShot(0, self.load)   # app moves between the two lists
+
+    def _tick(self):
+        state, level = read_status()
+        self.meter.setValue(int(max(METER_MIN, min(METER_MAX, level))))
+        self.meter.setFormat(f"{level:.0f} dB" if level > METER_MIN else "silent")
+        over = level > self.thresh.value()
+        self.meter.setStyleSheet("QProgressBar::chunk { background: %s; }"
+                                 % ("#3daee9" if not over else "#f67400"))
+        self.state_lbl.setText({"ducking": "Ducking now", "idle": "Listening",
+                                "disabled": "Turned off",
+                                "stopped": "Service not running"}.get(state, state))
+
+    def showEvent(self, e):
+        self.load()
+        self.timer.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        self.timer.stop()
+        self._flush()
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        e.ignore()
+        self.hide()
+
+
+class Tray(QSystemTrayIcon):
+    def __init__(self):
+        super().__init__()
+        self.settings = Settings(self)
+        self.menu = QMenu()
+        self.menu.aboutToShow.connect(self.build_menu)
+        self.setContextMenu(self.menu)
+        self.activated.connect(self.on_activated)
+        self.state = None
+        self.build_menu()
+        self.timer = QTimer(self, interval=250)
+        self.timer.timeout.connect(self.refresh_icon)
+        self.timer.start()
+        self.refresh_icon()
+        self.show()
+
+    def update_config(self, **changes):
+        cfg = load_config()
+        cfg.update(changes)
+        save_config(cfg)
+        self.refresh_icon(force=True)
+
+    def set_excluded(self, app, excluded):
+        cfg = load_config()
+        ex = set(cfg["exclude"])
+        (ex.add if excluded else ex.discard)(app)
+        self.update_config(exclude=sorted(ex))
+
+    def set_voice(self, app, binary, on):
+        cfg = load_config()
+        drop = {app.lower(), (binary or "").lower()} - {""}
+        voice = [v for v in cfg["voice_apps"] if str(v).lower() not in drop]
+        if on:
+            voice.append(app)
+        # a voice app is never ducked, so it doesn't belong on the exclude list
+        ex = [e for e in cfg["exclude"] if not (on and e == app)]
+        self.update_config(voice_apps=voice, exclude=ex)
+
+    def build_menu(self):
+        cfg = load_config()
+        m = self.menu
+        m.clear()
+
+        on = QAction("Ducking enabled", m, checkable=True, checked=cfg["enabled"])
+        on.toggled.connect(lambda v: self.update_config(enabled=v))
+        m.addAction(on)
+        m.addSeparator()
+
+        lvl = m.addMenu(f"Duck others to: {int(cfg['duck_level'])}%")
+        grp = QActionGroup(lvl)
+        picks = sorted(set(LEVEL_PICKS) | {int(cfg["duck_level"])})
+        for v in picks:
+            a = QAction(f"{v}%", lvl, checkable=True, checked=v == int(cfg["duck_level"]))
+            a.triggered.connect(lambda _=False, v=v: self.update_config(duck_level=v))
+            grp.addAction(a)
+            lvl.addAction(a)
+
+        th = m.addMenu(f"Sensitivity: {cfg['threshold_db']:.0f} dB")
+        grp = QActionGroup(th)
+        cur = int(round(cfg["threshold_db"]))
+        picks = sorted(set(THRESH_PICKS) | {cur}, reverse=True)
+        for v in picks:
+            hint = {-20: "  (loud voices only)", -45: "  (very sensitive)"}.get(v, "")
+            a = QAction(f"{v} dB{hint}", th, checkable=True, checked=v == cur)
+            a.triggered.connect(lambda _=False, v=v: self.update_config(threshold_db=float(v)))
+            grp.addAction(a)
+            th.addAction(a)
+
+        names, voice, other = app_lists(cfg)
+        vm = m.addMenu("Listen to")
+        for name in names:
+            a = QAction(name, vm, checkable=True, checked=name in voice)
+            b = voice.get(name, other.get(name, ""))
+            a.toggled.connect(lambda v, n=name, b=b: self.set_voice(n, b, v))
+            vm.addAction(a)
+
+        ex = m.addMenu("Don't duck")
+        excluded = set(cfg["exclude"])
+        if not other:
+            ex.addAction(QAction("(no other apps playing)", ex, enabled=False))
+        for name in sorted(other, key=str.lower):
+            a = QAction(name, ex, checkable=True, checked=name in excluded)
+            a.toggled.connect(lambda v, n=name: self.set_excluded(n, v))
+            ex.addAction(a)
+
+        m.addSeparator()
+        s = QAction("Settings...", m)
+        s.triggered.connect(self.open_settings)
+        m.addAction(s)
+        if not service_running():
+            r = QAction("Start ducking service", m)
+            r.triggered.connect(lambda: subprocess.run(["systemctl", "--user", "start", "vesktop-duck"]))
+            m.addAction(r)
+        q = QAction("Quit tray icon", m)
+        q.triggered.connect(QApplication.quit)
+        m.addAction(q)
+
+    def open_settings(self):
+        self.settings.show()
+        self.settings.raise_()
+        self.settings.activateWindow()
+
+    def on_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            if self.settings.isVisible():
+                self.settings.hide()
+            else:
+                self.open_settings()
+        elif reason == QSystemTrayIcon.MiddleClick:
+            self.update_config(enabled=not load_config()["enabled"])
+
+    def refresh_icon(self, force=False):
+        state, _ = read_status()
+        cfg = load_config()
+        if not cfg["enabled"] and state != "stopped":
+            state = "disabled"
+        if state == self.state and not force:
+            return
+        self.state = state
+        self.setIcon(duck_icon(state))
+        desc = {"idle": "listening", "ducking": "ducking now", "disabled": "off",
+                "stopped": "service not running"}.get(state, state)
+        self.setToolTip(f"Voice ducking: {desc}\n"
+                        f"Duck to {int(cfg['duck_level'])}%, sensitivity {cfg['threshold_db']:.0f} dB\n"
+                        "Left-click: settings · Middle-click: on/off")
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--export-icon":
+        # used by install.sh: write the duck as a PNG for the menu entry.
+        # Exit 1 if no emoji font has the duck (installer uses a theme icon).
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication(sys.argv)  # noqa: F841
+        if emoji_font() is None:
+            return 1
+        return 0 if duck_icon("idle").pixmap(128, 128).save(sys.argv[2]) else 1
+    app = QApplication(sys.argv)
+    app.setApplicationName("vesktop-duck-tray")
+    app.setDesktopFileName("vesktop-duck-tray")
+    app.setQuitOnLastWindowClosed(False)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("no system tray available", file=sys.stderr)
+        return 1
+    tray = Tray()  # noqa: F841
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
