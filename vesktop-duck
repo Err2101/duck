@@ -9,6 +9,12 @@ tray app (vesktop-duck-tray) edits; changes are picked up within RESCAN_S.
 
 Original volumes are saved to a state file so a crash can't leave apps stuck
 quiet (WirePlumber remembers per-app volumes).
+
+WirePlumber also hands an app's last volume to that app's NEXT stream, so a
+stream created mid-duck (browsers open new streams constantly) would start at
+our ducked level. Per-app memory (apps) catches that: a new stream that shows
+up at a volume we set while ducking gets the app's real volume instead, which
+otherwise ratchets the app quieter every duck.
 """
 import array
 import json
@@ -49,7 +55,9 @@ CHUNK_BYTES = RATE // 50 * 2  # 20ms of s16le mono
 last_voice = 0.0
 lock = threading.Lock()
 monitors = {}       # sink-input idx -> Popen
-streams = {}        # idx -> {"orig": [raw per channel], "set": [raw] or None}
+streams = {}        # idx -> {"orig": [raw per channel], "set": [raw] or None, "app": name}
+apps = {}           # application.name -> {"orig": [raw], "ducked": [recent ducked raw values]}
+APP_DUCKED_KEEP = 64  # recent ducked values remembered per app (covers a full fade)
 factor = 1.0
 config_mtime = None
 status = None
@@ -121,8 +129,36 @@ def set_vol(idx, raw):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def remember_orig(st):
+    if st.get("app"):
+        apps.setdefault(st["app"], {"orig": None, "ducked": []})["orig"] = st["orig"]
+
+
+def remember_ducked(st, raw):
+    if st.get("app"):
+        d = apps.setdefault(st["app"], {"orig": st["orig"], "ducked": []})["ducked"]
+        if raw not in d:
+            d.append(raw)
+            del d[:-APP_DUCKED_KEEP]
+
+
+def initial_orig(app, cur):
+    """Baseline for a stream we haven't seen. If it starts at a volume we set
+    while ducking another stream of the same app, that's WirePlumber restoring
+    our ducked level: use the app's real volume instead. Returns (orig, fixed)."""
+    a = apps.get(app)
+    if not a or not a["orig"]:
+        return cur, False
+    if not any(len(d) == len(cur) and all(abs(x - y) <= 700 for x, y in zip(cur, d)) or
+               all(abs(x - max(d)) <= 700 for x in cur) for d in a["ducked"]):
+        return cur, False
+    o = a["orig"]
+    return (list(o) if len(o) == len(cur) else [max(o)] * len(cur)), True
+
+
 def save_state():
     data = {str(i): s["orig"] for i, s in streams.items() if s["set"] is not None}
+    data["apps"] = apps
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
@@ -137,6 +173,7 @@ def recover_state():
             data = json.load(f)
     except (OSError, json.JSONDecodeError):
         return
+    apps.update(data.pop("apps", {}))
     live = {si["index"] for si in pactl_inputs()}
     for idx, raw in data.items():
         if int(idx) in live:
@@ -234,12 +271,20 @@ def rescan():
         if not cur:
             continue
         st = streams.get(idx)
+        app = props.get("application.name", "")
         if st is None:
-            streams[idx] = {"orig": cur, "set": None}
+            orig, fixed = initial_orig(app, cur)
+            # fixed: pretend we set cur so apply() puts it back to orig
+            streams[idx] = st = {"orig": orig, "set": cur if fixed else None, "app": app}
+            if fixed:
+                log(f"sink-input {idx} ({app}) started at our ducked volume {cur};"
+                    f" restoring {orig}")
+            remember_orig(st)
         elif st["set"] is None or any(abs(a - b) > 700 for a, b in zip(cur, st["set"])):
             # user (or app) changed the volume: treat it as the new baseline
             st["orig"] = cur if st["set"] is None else [int(v / max(factor, 0.01)) for v in cur]
             st["set"] = None if factor >= 0.999 else st["set"]
+            remember_orig(st)
     for idx in list(streams):
         if idx not in live:
             del streams[idx]
@@ -258,6 +303,7 @@ def apply():
             if raw != st["set"]:
                 set_vol(idx, raw)
                 st["set"] = raw
+                remember_ducked(st, raw)
                 changed = True
     if changed:
         save_state()
@@ -267,8 +313,10 @@ def restore_all(*_):
     for idx, st in streams.items():
         if st["set"] is not None:
             set_vol(idx, st["orig"])
+    for st in streams.values():
+        st["set"] = None
     try:
-        os.remove(STATE)
+        save_state()               # keeps only the per-app memory
     except OSError:
         pass
     write_status("stopped -100")
